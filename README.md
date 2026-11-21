@@ -1,11 +1,12 @@
 # ComfyUI-OllamaPromptEnhancer ⚡
 
-Ultra-fast, low-VRAM **Ollama** prompt enhancer custom node for ComfyUI with system prompt presets, vision/video frame sampling, and elastic VRAM handoff.
+Ultra-fast, low-VRAM prompt enhancer custom node for ComfyUI supporting **LM Studio (Bionic)** and **Ollama**, with system prompt presets, vision/video frame sampling, and elastic VRAM handoff.
 
 ## Features
 
+- **Hybrid Engine Auto-Detection**: Seamlessly connects to **LM Studio** (`127.0.0.1:1234` / `1235`) via OpenAI-compatible API or **Ollama** (`127.0.0.1:11434`). If Ollama is uninstalled, it transparently routes requests to LM Studio without breaking existing workflows.
 - **Elastic VRAM Handoff (`comfy_vram = auto`)**: Automatically calculates the exact GPU memory needed by the LLM and offloads only the required amount from ComfyUI before loading the model, preventing Windows shared-VRAM slowdowns.
-- **Zero-Footprint Unload (`keep_alive = 0`)**: Immediately frees GPU VRAM after prompt generation so diffusion/video models get 100% of the GPU, while keeping GGUF weights warm in system RAM cache for ~1–3s reloads.
+- **Zero-Footprint Unload (`keep_alive = 0`)**: Immediately frees GPU VRAM after prompt generation so diffusion/video models get 100% of the GPU (supports both LM Studio `/api/v1/models/unload` and Ollama `/api/generate`), while keeping GGUF weights warm in system RAM cache for ~1–3s reloads.
 - **Built-in System Prompt Presets + Custom Rules**:
   - `General (natural language)`
   - `Flux / Qwen-Image / HiDream`
@@ -36,7 +37,7 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/LBayani/ComfyUI-OllamaPromptEnhancer.git
 ```
 
-Restart ComfyUI. Make sure [Ollama](https://ollama.com/) is running (`http://127.0.0.1:11434`).
+Restart ComfyUI. Make sure **LM Studio** (`lms server start` or Developer tab on port 1234/1235) or **Ollama** (`http://127.0.0.1:11434`) is running.
 
 ## Example Workflows
 
