@@ -22,6 +22,11 @@ Ultra-fast, low-VRAM prompt enhancer custom node for ComfyUI supporting **LM Stu
 - **Vision & Video Batch Ready**: Accepts `IMAGE` inputs (single images or full video batches) and automatically samples `max_images` evenly spaced keyframes while dynamically expanding `num_ctx`.
 - **Smart Thinking Bypass**: Disables reasoning overhead (`think = off`) and automatically applies a prefill bypass for thinking-only VLMs (such as `qwen3-vl`).
 - **Instant Cancel & LRU Cache**: Streams tokens with a ComfyUI progress bar, aborts generation immediately on **Cancel**, and caches identical requests in memory.
+- **Cloud Claude models (`provider`)**: switch one widget between the local LLM and Claude:
+  - `local (LM Studio / Ollama)` — default, free, everything stays on your GPU.
+  - `Claude account (CLI)` — runs the [Claude Code](https://claude.com/claude-code) CLI headless (`claude -p`), so requests are covered by your Claude Pro/Max subscription. Install Claude Code and run `claude` once to log in. `ANTHROPIC_API_KEY` is ignored on this path so it never bills the API by accident.
+  - `Anthropic API (key)` — direct Anthropic API call, billed per token. Needs `ANTHROPIC_API_KEY` (or `ant auth login`) and the `anthropic` Python package.
+  - `cloud_model` (`sonnet` / `opus` / `haiku` / `fable`), `cloud_effort` (`low` … `max`) and `cloud_timeout` configure the cloud call. Images go to Claude too (downscaled by `image_max_side`), presets and system prompts work the same way.
 
 ## Nodes (Category: `Ollama`)
 
@@ -38,6 +43,11 @@ git clone https://github.com/LBayani/ComfyUI-OllamaPromptEnhancer.git
 ```
 
 Restart ComfyUI. Make sure **LM Studio** (`lms server start` or Developer tab on port 1234/1235) or **Ollama** (`http://127.0.0.1:11434`) is running.
+
+## Changelog
+
+- **1.1.0** — Cloud Claude provider: Claude account via Claude Code CLI (subscription) or Anthropic API key; new `provider`, `cloud_model`, `cloud_effort`, `cloud_timeout` inputs (appended last, existing workflows load unchanged).
+- **1.0.0** — LM Studio (Bionic) + Ollama backends, presets, vision/video frames, VRAM handoff.
 
 ## Example Workflows
 

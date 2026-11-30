@@ -9,13 +9,19 @@ Design goals (RTX 3090 24 GB + 42 GB RAM):
             elastic-VRAM mode); the GGUF stays in the OS file cache, so the next load takes ~1 s.
   * hybrid: auto-detects LM Studio (ports 1234, 1235) and Ollama (port 11434). Works seamlessly
             even if Ollama is removed and replaced by LM Studio / Bionic.
+  * cloud:  optional Claude backend - either through the logged-in Claude Code CLI (`claude -p`,
+            uses the Claude Pro/Max subscription) or the Anthropic API (ANTHROPIC_API_KEY).
 """
 
 import base64
 import hashlib
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from collections import OrderedDict
 
 import requests
@@ -39,6 +45,16 @@ _CTX_ERR_RE = re.compile(r"request \((\d+) tokens\) exceeds the available contex
 
 # Short reasoning block placed as assistant turn: model sees a completed <think> block and outputs directly
 _NO_THINK_PREFILL = {"role": "assistant", "content": "<think>\nI will write the prompt directly without thinking.\n</think>\n\n"}
+
+
+PROVIDERS = ["local (LM Studio / Ollama)", "Claude account (CLI)", "Anthropic API (key)"]
+CLOUD_MODELS = {  # CLI alias -> API model id
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
+    "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5-1",
+}
+CLOUD_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 
 
 def _ctx_round(n: int) -> int:
@@ -389,6 +405,95 @@ def _chat_ollama(base: str, payload: dict, num_predict: int, abort_on_thinking: 
     return "".join(content), "".join(thinking)
 
 
+# ----------------------------------------------------------------------------- cloud (Claude)
+def _find_claude_cli() -> str:
+    exe = shutil.which("claude")
+    if exe:
+        return exe
+    fallback = os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
+    if os.path.isfile(fallback):
+        return fallback
+    raise RuntimeError("Claude CLI not found. Install Claude Code and run `claude` once to log in.")
+
+
+def _chat_claude_cli(model: str, effort: str, system: str, prompt: str, images_b64: list, timeout: int) -> str:
+    """Headless `claude -p` call: billed to the Claude account the CLI is logged in with."""
+    with tempfile.TemporaryDirectory(prefix="ope_claude_") as tmp:
+        lines = []
+        for i, b64 in enumerate(images_b64, start=1):
+            path = os.path.join(tmp, f"picture_{i}.jpg")
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(b64))
+            lines.append(f"<Picture {i}> is the image file {path} - open it with the Read tool before answering.")
+        full_prompt = "\n".join(lines + [prompt])
+
+        cmd = [_find_claude_cli(), "-p", "--output-format", "json", "--strict-mcp-config",
+               "--max-turns", "6", "--tools", "Read", "--allowedTools", "Read", "--add-dir", tmp,
+               "--model", model, "--effort", effort]
+        if system:
+            cmd += ["--system-prompt", system]
+
+        env = os.environ.copy()
+        # without these the CLI would bill the API key instead of the subscription
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_AUTH_TOKEN", None)
+
+        proc = subprocess.run(cmd, input=full_prompt, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", cwd=tmp, env=env, timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise RuntimeError(f"Claude CLI failed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+    if data.get("is_error"):
+        raise RuntimeError(f"Claude CLI error: {data.get('result') or data.get('subtype')}")
+    return data.get("result", "")
+
+
+def _chat_anthropic_api(model: str, effort: str, system: str, prompt: str, images_b64: list, timeout: int) -> str:
+    """Anthropic Messages API, credentials from ANTHROPIC_API_KEY / `ant auth login`."""
+    try:
+        import anthropic
+    except ImportError:
+        raise RuntimeError("Anthropic API provider needs the `anthropic` package: pip install anthropic")
+
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}}
+               for b64 in images_b64]
+    content.append({"type": "text", "text": prompt})
+    kwargs = {}
+    if model != "claude-haiku-5-5":
+        # on a safety decline the API re-runs the request on a fallback model instead of failing
+        kwargs = {"extra_headers": {"anthropic-beta": "server-side-fallback-2026-07-01"},
+                  "extra_body": {"fallbacks": "default"}}
+
+    client = anthropic.Anthropic(timeout=float(timeout))
+    try:
+        response = client.messages.create(
+            model=model,
+            max_tokens=16000,
+            system=system or anthropic.NOT_GIVEN,
+            output_config={"effort": effort},
+            messages=[{"role": "user", "content": content}],
+            **kwargs,
+        )
+    except anthropic.AuthenticationError:
+        raise RuntimeError("Anthropic API: no valid credentials. Set ANTHROPIC_API_KEY or run `ant auth login`.")
+    except TypeError as e:
+        if "authentication" not in str(e).lower():
+            raise
+        raise RuntimeError("Anthropic API: no credentials found. Set ANTHROPIC_API_KEY or run `ant auth login`.")
+    except anthropic.RateLimitError as e:
+        raise RuntimeError(f"Anthropic API rate limit: {e.message}")
+    except anthropic.APIStatusError as e:
+        raise RuntimeError(f"Anthropic API error {e.status_code}: {e.message}")
+    except anthropic.APIConnectionError:
+        raise RuntimeError("Anthropic API: network error, check the internet connection.")
+
+    if response.stop_reason == "refusal":
+        raise RuntimeError("Claude declined this request (stop_reason=refusal).")
+    return "".join(b.text for b in response.content if b.type == "text")
+
+
 # ----------------------------------------------------------------------------- nodes
 class OllamaPromptEnhancer:
     @classmethod
@@ -431,6 +536,15 @@ class OllamaPromptEnhancer:
                     "tooltip": "How to make room on the GPU for the LLM before it loads."}),
                 "bypass": ("BOOLEAN", {"default": False, "tooltip": "Pass the prompt through unchanged."}),
                 "use_cache": ("BOOLEAN", {"default": True}),
+                # appended last so widget order of saved workflows stays valid
+                "provider": (PROVIDERS, {"default": PROVIDERS[0],
+                    "tooltip": "local = LM Studio / Ollama. Claude account = the logged-in Claude Code CLI "
+                               "(subscription). Anthropic API = ANTHROPIC_API_KEY (paid per token)."}),
+                "cloud_model": (list(CLOUD_MODELS), {"default": "sonnet",
+                    "tooltip": "Claude model for the cloud providers (local `model` is ignored then)."}),
+                "cloud_effort": (CLOUD_EFFORTS, {"default": "low",
+                    "tooltip": "Claude reasoning effort. low is fast and enough for prompt rewriting."}),
+                "cloud_timeout": ("INT", {"default": 300, "min": 30, "max": 3600, "step": 10}),
             },
         }
 
@@ -445,13 +559,17 @@ class OllamaPromptEnhancer:
 
     def enhance(self, prompt, model, preset, system_prompt, seed, temperature, max_tokens, num_ctx,
                 keep_alive, think, image=None, ollama_url=DEFAULT_URL, top_p=0.9, num_gpu_layers=-1,
-                image_max_side=768, max_images=4, comfy_vram=VRAM_MODES[0], bypass=False, use_cache=True):
+                image_max_side=768, max_images=4, comfy_vram=VRAM_MODES[0], bypass=False, use_cache=True,
+                provider=PROVIDERS[0], cloud_model="sonnet", cloud_effort="low", cloud_timeout=300):
         preset_text = PRESETS.get(preset, "")
         extra = (system_prompt or "").strip()
         system = extra if preset == "Custom" else (preset_text + ("\n\n" + extra if extra else ""))
 
         if bypass or not prompt.strip() and image is None:
             return (prompt, prompt, system)
+        if provider != PROVIDERS[0]:
+            return self._enhance_cloud(prompt, preset, system, image, image_max_side, max_images, use_cache,
+                                       provider, cloud_model, cloud_effort, cloud_timeout)
         if model.startswith("<"):
             raise RuntimeError(f"Selected model is not available: {model}")
 
@@ -556,6 +674,16 @@ class OllamaPromptEnhancer:
                 _unload(base_url, backend, model)
             raise
 
+        result = self._finish(content, preset)
+        if use_cache:
+            _cache[key] = result
+            while len(_cache) > _CACHE_MAX:
+                _cache.popitem(last=False)
+
+        return (result, prompt, system)
+
+    @staticmethod
+    def _finish(content, preset):
         result = _clean(content)
         if "JSON" in preset and "{" in result and "}" in result:
             s, e = result.find("{"), result.rfind("}")
@@ -569,12 +697,34 @@ class OllamaPromptEnhancer:
             raise RuntimeError(
                 "LLM returned an empty answer. If using a reasoning model, raise max_tokens or set think=off."
             )
+        return result
 
+    def _enhance_cloud(self, prompt, preset, system, image, image_max_side, max_images, use_cache,
+                       provider, cloud_model, cloud_effort, cloud_timeout):
+        images_b64 = _images_to_b64(image, image_max_side, max_images) if image is not None else []
+        img_hash = hashlib.sha1("".join(images_b64).encode()).hexdigest() if images_b64 else ""
+        user_text = prompt.strip() or "Describe the image."
+        key = hashlib.sha1(
+            json.dumps([provider, cloud_model, cloud_effort, system, user_text, img_hash], sort_keys=True).encode()
+        ).hexdigest()
+
+        if use_cache and key in _cache:
+            _cache.move_to_end(key)
+            print("[OllamaPromptEnhancer] cache hit")
+            return (_cache[key], prompt, system)
+
+        _interrupted()
+        if provider == PROVIDERS[1]:
+            content = _chat_claude_cli(cloud_model, cloud_effort, system, user_text, images_b64, cloud_timeout)
+        else:
+            content = _chat_anthropic_api(CLOUD_MODELS[cloud_model], cloud_effort, system, user_text,
+                                          images_b64, cloud_timeout)
+
+        result = self._finish(content, preset)
         if use_cache:
             _cache[key] = result
             while len(_cache) > _CACHE_MAX:
                 _cache.popitem(last=False)
-
         return (result, prompt, system)
 
     @staticmethod

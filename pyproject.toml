@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-ollamapromptenhancer"
+description = "Fast low-VRAM prompt enhancer for ComfyUI: LM Studio / Ollama locally, or Claude in the cloud (subscription via Claude Code CLI, or Anthropic API)."
+version = "1.1.0"
+dependencies = ["requests"]
+
+[project.optional-dependencies]
+anthropic-api = ["anthropic"]
+
+[project.urls]
+Repository = "https://github.com/LBayani/ComfyUI-OllamaPromptEnhancer"
+
+[tool.comfy]
+DisplayName = "Ollama Prompt Enhancer"
